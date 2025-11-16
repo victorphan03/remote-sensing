@@ -4,19 +4,26 @@ import torch.optim as optim
 from torch.utils.data import DataLoader
 import numpy as np
 from sklearn.metrics import jaccard_score, f1_score
-from typing import Dict, Any, Optional, Callable
+from typing import Dict, Any, Optional, Callable, Union
 import os
 import logging
 from datetime import datetime
 import json
 
+# Import model registry
+from models.registry import (
+    ModelConfig, ModelType, BaseModel, create_model, 
+    list_available_models, get_model_registry
+)
+from models.registry.loader import model_loader
+
 
 class SegmentationTrainer:
-    """Trainer class for segmentation models."""
+    """Trainer class for segmentation models with flexible model selection."""
     
     def __init__(
         self,
-        model: nn.Module,
+        model: Union[nn.Module, BaseModel, str],
         train_loader: DataLoader,
         val_loader: DataLoader,
         criterion: nn.Module,
@@ -25,8 +32,24 @@ class SegmentationTrainer:
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         checkpoint_dir: str = "checkpoints",
         log_dir: str = "logs",
+        model_config: Optional[Dict[str, Any]] = None,
     ):
-        self.model = model.to(device)
+        # Handle different model input types
+        if isinstance(model, str):
+            # Model type string - create from registry
+            self.model_wrapper = self._create_model_from_type(model, model_config or {})
+            self.model = self.model_wrapper.model.to(device)
+        elif isinstance(model, BaseModel):
+            # BaseModel instance
+            self.model_wrapper = model
+            if not hasattr(model, 'model') or model.model is None:
+                model.build_model()
+            self.model = model.model.to(device)
+        else:
+            # Direct PyTorch model
+            self.model = model.to(device)
+            self.model_wrapper = None
+        
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.criterion = criterion
@@ -43,6 +66,9 @@ class SegmentationTrainer:
         # Setup logging
         self.logger = self._setup_logger()
         
+        # Log model information
+        self._log_model_info()
+        
         # Training state
         self.current_epoch = 0
         self.best_val_score = 0.0
@@ -53,6 +79,63 @@ class SegmentationTrainer:
             "val_f1": [],
             "learning_rates": []
         }
+    
+    def _create_model_from_type(self, model_type: str, config: Dict[str, Any]) -> BaseModel:
+        """Create model from type string using registry"""
+        model_config = ModelConfig(
+            model_type=model_type,
+            input_channels=config.get('input_channels', 3),
+            num_classes=config.get('num_classes', 1),
+            input_size=config.get('input_size', (256, 256)),
+            pretrained=config.get('pretrained', True),
+            architecture_params=config.get('architecture_params', {})
+        )
+        
+        # Handle pretrained models specially
+        if model_type == ModelType.PRETRAINED.value:
+            model_path = config.get('model_path')
+            if not model_path:
+                raise ValueError("model_path is required for pretrained models")
+            return model_loader.load_user_model(
+                model_path,
+                input_channels=model_config.input_channels,
+                num_classes=model_config.num_classes,
+                input_size=model_config.input_size
+            )
+        
+        return create_model(model_type, model_config)
+    
+    def _log_model_info(self):
+        """Log information about the model being trained"""
+        if self.model_wrapper:
+            model_info = self.model_wrapper.get_model_info()
+            self.logger.info("Model Information:")
+            for key, value in model_info.items():
+                self.logger.info(f"  {key}: {value}")
+        else:
+            total_params = sum(p.numel() for p in self.model.parameters())
+            self.logger.info(f"Model: {type(self.model).__name__}")
+            self.logger.info(f"Total parameters: {total_params:,}")
+        
+        trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        self.logger.info(f"Trainable parameters: {trainable_params:,}")
+    
+    def get_model_summary(self) -> Dict[str, Any]:
+        """Get comprehensive model summary"""
+        summary = {
+            "model_class": type(self.model).__name__,
+            "total_parameters": sum(p.numel() for p in self.model.parameters()),
+            "trainable_parameters": sum(p.numel() for p in self.model.parameters() if p.requires_grad),
+            "device": str(self.device),
+            "current_epoch": self.current_epoch,
+            "best_val_score": self.best_val_score
+        }
+        
+        if self.model_wrapper:
+            summary["model_info"] = self.model_wrapper.get_model_info()
+            summary["model_type"] = self.model_wrapper.config.model_type
+        
+        return summary
     
     def _setup_logger(self) -> logging.Logger:
         """Setup training logger."""
@@ -234,7 +317,7 @@ class SegmentationTrainer:
         self.logger.info("Training completed!")
     
     def save_checkpoint(self, filename: str):
-        """Save model checkpoint."""
+        """Save model checkpoint with model registry support."""
         checkpoint_path = os.path.join(self.checkpoint_dir, filename)
         
         checkpoint = {
@@ -243,28 +326,71 @@ class SegmentationTrainer:
             "optimizer_state_dict": self.optimizer.state_dict(),
             "best_val_score": self.best_val_score,
             "training_history": self.training_history,
+            "model_summary": self.get_model_summary(),
         }
+        
+        # Add model wrapper information
+        if self.model_wrapper:
+            checkpoint["model_config"] = {
+                "model_type": self.model_wrapper.config.model_type,
+                "input_channels": self.model_wrapper.config.input_channels,
+                "num_classes": self.model_wrapper.config.num_classes,
+                "input_size": self.model_wrapper.config.input_size,
+                "architecture_params": self.model_wrapper.config.architecture_params,
+                "pretrained": self.model_wrapper.config.pretrained
+            }
+            checkpoint["model_info"] = self.model_wrapper.get_model_info()
         
         if self.scheduler:
             checkpoint["scheduler_state_dict"] = self.scheduler.state_dict()
         
         torch.save(checkpoint, checkpoint_path)
         self.logger.info(f"Checkpoint saved: {checkpoint_path}")
+        
+        # Use model wrapper's save method if available
+        if self.model_wrapper and hasattr(self.model_wrapper, 'save_checkpoint'):
+            wrapper_path = checkpoint_path.replace('.pth', '_wrapper.pth')
+            try:
+                metrics = {
+                    'val_iou': self.training_history["val_iou"][-1] if self.training_history["val_iou"] else 0,
+                    'val_f1': self.training_history["val_f1"][-1] if self.training_history["val_f1"] else 0
+                }
+                self.model_wrapper.save_checkpoint(
+                    wrapper_path, 
+                    self.current_epoch,
+                    self.optimizer,
+                    self.training_history["val_loss"][-1] if self.training_history["val_loss"] else 0,
+                    metrics
+                )
+                self.logger.info(f"Model wrapper checkpoint saved: {wrapper_path}")
+            except Exception as e:
+                self.logger.warning(f"Failed to save model wrapper checkpoint: {e}")
     
-    def load_checkpoint(self, checkpoint_path: str):
-        """Load model checkpoint."""
+    def load_checkpoint(self, checkpoint_path: str, load_optimizer: bool = True):
+        """Load model checkpoint with model registry support."""
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
         
         self.model.load_state_dict(checkpoint["model_state_dict"])
-        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        
+        if load_optimizer:
+            self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        
         self.current_epoch = checkpoint["epoch"]
         self.best_val_score = checkpoint["best_val_score"]
         self.training_history = checkpoint["training_history"]
         
-        if self.scheduler and "scheduler_state_dict" in checkpoint:
+        if self.scheduler and "scheduler_state_dict" in checkpoint and load_optimizer:
             self.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
         
+        # Log model information from checkpoint
+        if "model_info" in checkpoint:
+            self.logger.info("Loaded model information:")
+            for key, value in checkpoint["model_info"].items():
+                self.logger.info(f"  {key}: {value}")
+        
         self.logger.info(f"Checkpoint loaded: {checkpoint_path}")
+        
+        return checkpoint
     
     def save_training_history(self):
         """Save training history to JSON file."""
@@ -277,41 +403,101 @@ class SegmentationTrainer:
 
 
 def create_trainer(
-    model: nn.Module,
+    model: Union[nn.Module, BaseModel, str],
     train_loader: DataLoader,
     val_loader: DataLoader,
     learning_rate: float = 1e-3,
     weight_decay: float = 1e-4,
+    model_config: Optional[Dict[str, Any]] = None,
     **kwargs
 ) -> SegmentationTrainer:
-    """Factory function to create trainer with default settings."""
+    """Factory function to create trainer with flexible model support."""
+    
+    # Handle model creation if string provided
+    if isinstance(model, str):
+        # Will be handled in SegmentationTrainer.__init__
+        pass
+    elif isinstance(model, BaseModel):
+        if not hasattr(model, 'model') or model.model is None:
+            model.build_model()
+        optimizer_model = model.model
+    else:
+        optimizer_model = model
     
     # Loss function (Binary Cross Entropy with Logits + Dice Loss)
     criterion = CombinedLoss()
     
-    # Optimizer
-    optimizer = optim.AdamW(
-        model.parameters(),
-        lr=learning_rate,
-        weight_decay=weight_decay
-    )
+    # Create optimizer - handle case where model is string
+    if isinstance(model, str):
+        # Optimizer will be created after model is built in trainer
+        optimizer = None
+    else:
+        optimizer = optim.AdamW(
+            optimizer_model.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay
+        )
     
     # Learning rate scheduler
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer,
-        mode='max',
-        factor=0.5,
-        patience=5,
-        verbose=True
-    )
+    scheduler = None
+    if optimizer is not None:
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode='max',
+            factor=0.5,
+            patience=5,
+            verbose=True
+        )
     
-    return SegmentationTrainer(
+    trainer = SegmentationTrainer(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
         criterion=criterion,
         optimizer=optimizer,
         scheduler=scheduler,
+        model_config=model_config,
+        **kwargs
+    )
+    
+    # Create optimizer and scheduler if model was string
+    if isinstance(model, str):
+        trainer.optimizer = optim.AdamW(
+            trainer.model.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay
+        )
+        trainer.scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            trainer.optimizer,
+            mode='max',
+            factor=0.5,
+            patience=5,
+            verbose=True
+        )
+    
+    return trainer
+
+
+def create_model_trainer(
+    model_type: str,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    model_config: Dict[str, Any],
+    training_config: Dict[str, Any] = None,
+    **kwargs
+) -> SegmentationTrainer:
+    """Factory function to create trainer with model type and configuration."""
+    
+    if training_config is None:
+        training_config = {}
+    
+    return create_trainer(
+        model=model_type,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        learning_rate=training_config.get('learning_rate', 1e-3),
+        weight_decay=training_config.get('weight_decay', 1e-4),
+        model_config=model_config,
         **kwargs
     )
 

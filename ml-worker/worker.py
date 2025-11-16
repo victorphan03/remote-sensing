@@ -8,13 +8,19 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional
 import logging
 from pathlib import Path
+import json
 
 # Add src to path for imports
 sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
 
-from src.models.segmentation import create_model
+# Import from updated model registry system
+from src.models.registry import (
+    ModelConfig, ModelType, create_model, list_available_models,
+    get_model_registry
+)
+from src.models.registry.loader import model_loader, validate_model_file, register_model_file
 from src.data.dataset import create_dataloaders
-from src.training.trainer import create_trainer
+from src.training.trainer import create_model_trainer
 
 # Celery configuration
 celery_app = Celery(
@@ -41,12 +47,13 @@ logger = logging.getLogger(__name__)
 @celery_app.task(bind=True)
 def train_model(self, job_id: str, config: Optional[Dict[str, Any]] = None):
     """
-    Celery task for training segmentation models.
+    Celery task for training segmentation models with flexible model selection.
     
     Args:
         job_id: Training job ID from database
         config: Training configuration containing:
-            - model_type: str (unet, deeplabv3, segnet)
+            - model_type: str (unet, deeplabv3_plus, attention_unet, custom_cnn, pretrained)
+            - model_config: dict with model-specific parameters
             - hyperparameters: dict
             - project_id: str
             - data_paths: dict with train/val image and mask paths
@@ -66,6 +73,7 @@ def train_model(self, job_id: str, config: Optional[Dict[str, Any]] = None):
         
         # Extract configuration
         model_type = config.get("model_type", "unet")
+        model_config = config.get("model_config", {})
         hyperparameters = config.get("hyperparameters", {})
         project_id = config.get("project_id")
         data_paths = config.get("data_paths", {})
@@ -78,6 +86,18 @@ def train_model(self, job_id: str, config: Optional[Dict[str, Any]] = None):
         checkpoint_dir = Path(f"/tmp/models/{job_id}")
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         
+        # Log available models
+        available_models = list_available_models()
+        logger.info(f"Available models: {available_models}")
+        
+        # Validate model type
+        if model_type not in available_models:
+            # Check if it's a pretrained model path
+            if model_type == "pretrained" or model_config.get("model_path"):
+                logger.info("Using custom pretrained model")
+            else:
+                raise ValueError(f"Unknown model type: {model_type}. Available: {available_models}")
+        
         # Progress callback
         def progress_callback(progress: int, metric_value: float):
             self.update_state(
@@ -89,14 +109,7 @@ def train_model(self, job_id: str, config: Optional[Dict[str, Any]] = None):
                 }
             )
         
-        # Create model
-        logger.info(f"Creating {model_type} model...")
-        model = create_model(
-            model_type=model_type,
-            **hyperparameters.get("model_params", {})
-        )
-        
-        # Create data loaders
+        # Create data loaders first
         logger.info("Creating data loaders...")
         train_loader, val_loader = create_dataloaders(
             train_image_paths=data_paths["train_images"],
@@ -110,18 +123,28 @@ def train_model(self, job_id: str, config: Optional[Dict[str, Any]] = None):
         
         self.update_state(
             state="PROGRESS",
-            meta={"message": "Data loaders created, starting training...", "progress": 10}
+            meta={"message": "Creating model...", "progress": 10}
         )
         
-        # Create trainer
-        trainer = create_trainer(
-            model=model,
+        # Create trainer with model type and configuration
+        logger.info(f"Creating trainer for {model_type} model...")
+        trainer = create_model_trainer(
+            model_type=model_type,
             train_loader=train_loader,
             val_loader=val_loader,
-            learning_rate=hyperparameters.get("learning_rate", 1e-3),
-            weight_decay=hyperparameters.get("weight_decay", 1e-4),
+            model_config=model_config,
+            training_config=hyperparameters,
             checkpoint_dir=str(checkpoint_dir),
         )
+        
+        self.update_state(
+            state="PROGRESS",
+            meta={"message": "Model created, starting training...", "progress": 15}
+        )
+        
+        # Log model information
+        model_summary = trainer.get_model_summary()
+        logger.info(f"Model summary: {json.dumps(model_summary, indent=2)}")
         
         # Start training
         epochs = hyperparameters.get("epochs", 50)
@@ -136,10 +159,10 @@ def train_model(self, job_id: str, config: Optional[Dict[str, Any]] = None):
         # Get final metrics
         final_metrics = {
             "best_val_score": trainer.best_val_score,
-            "final_train_loss": trainer.training_history["train_loss"][-1],
-            "final_val_loss": trainer.training_history["val_loss"][-1],
-            "final_val_iou": trainer.training_history["val_iou"][-1],
-            "final_val_f1": trainer.training_history["val_f1"][-1],
+            "final_train_loss": trainer.training_history["train_loss"][-1] if trainer.training_history["train_loss"] else 0,
+            "final_val_loss": trainer.training_history["val_loss"][-1] if trainer.training_history["val_loss"] else 0,
+            "final_val_iou": trainer.training_history["val_iou"][-1] if trainer.training_history["val_iou"] else 0,
+            "final_val_f1": trainer.training_history["val_f1"][-1] if trainer.training_history["val_f1"] else 0,
         }
         
         # Save model to storage (would upload to GCS in production)
@@ -152,6 +175,7 @@ def train_model(self, job_id: str, config: Optional[Dict[str, Any]] = None):
             "message": "Training completed successfully",
             "metrics": final_metrics,
             "model_path": model_path,
+            "model_summary": model_summary,
             "progress": 100,
         }
         
@@ -254,9 +278,20 @@ def predict_mask(self, job_id: str, config: Dict[str, Any]):
 
 
 def get_default_config() -> Dict[str, Any]:
-    """Get default training configuration."""
+    """Get default training configuration with model registry support."""
     return {
         "model_type": "unet",
+        "model_config": {
+            "input_channels": 3,
+            "num_classes": 5,  # Urban segmentation classes
+            "input_size": [512, 512],
+            "pretrained": True,
+            "architecture_params": {
+                "encoder_name": "resnet34",
+                "encoder_weights": "imagenet",
+                "decoder_channels": [256, 128, 64, 32, 16]
+            }
+        },
         "hyperparameters": {
             "batch_size": 8,
             "learning_rate": 1e-3,
@@ -265,14 +300,103 @@ def get_default_config() -> Dict[str, Any]:
             "image_size": [512, 512],
             "num_workers": 4,
             "early_stopping_patience": 10,
-            "model_params": {
-                "encoder_name": "resnet34",
-                "encoder_weights": "imagenet",
-                "in_channels": 3,
-                "classes": 1,
-            }
         }
     }
+
+
+@celery_app.task
+def get_available_models():
+    """Get list of available models from registry."""
+    try:
+        registry_models = list_available_models()
+        pretrained_models = model_loader.get_available_models()
+        
+        return {
+            "status": "success",
+            "registry_models": registry_models,
+            "pretrained_models": pretrained_models["pretrained_models"],
+            "total_models": len(registry_models) + len(pretrained_models["pretrained_models"])
+        }
+    except Exception as e:
+        logger.error(f"Failed to get available models: {e}")
+        return {
+            "status": "error",
+            "message": str(e)
+        }
+
+
+@celery_app.task(bind=True)
+def validate_user_model(self, model_path: str, model_name: str = None):
+    """
+    Validate a user-provided model file.
+    
+    Args:
+        model_path: Path to the model file
+        model_name: Optional name for the model
+    """
+    try:
+        logger.info(f"Validating user model: {model_path}")
+        
+        self.update_state(
+            state="PROGRESS",
+            meta={"message": "Validating model file...", "progress": 20}
+        )
+        
+        # Validate the model
+        validation = validate_model_file(model_path)
+        
+        if validation["valid"]:
+            self.update_state(
+                state="PROGRESS", 
+                meta={"message": "Registering model...", "progress": 60}
+            )
+            
+            # Register the model if validation successful
+            if model_name:
+                registered_path = register_model_file(
+                    model_path,
+                    model_name,
+                    metadata={
+                        "validation_date": str(datetime.now()),
+                        "validation_result": validation,
+                        "source": "user_upload"
+                    }
+                )
+                
+                self.update_state(
+                    state="PROGRESS",
+                    meta={"message": "Model registered successfully", "progress": 100}
+                )
+                
+                return {
+                    "status": "completed",
+                    "message": "Model validated and registered successfully",
+                    "validation": validation,
+                    "registered_path": registered_path,
+                    "progress": 100
+                }
+            else:
+                return {
+                    "status": "completed",
+                    "message": "Model validated successfully",
+                    "validation": validation,
+                    "progress": 100
+                }
+        else:
+            return {
+                "status": "failed",
+                "message": f"Model validation failed: {validation['error']}",
+                "validation": validation,
+                "progress": 100
+            }
+            
+    except Exception as e:
+        logger.error(f"Model validation failed: {e}")
+        return {
+            "status": "failed",
+            "message": f"Model validation failed: {str(e)}",
+            "progress": 0
+        }
 
 
 if __name__ == "__main__":
