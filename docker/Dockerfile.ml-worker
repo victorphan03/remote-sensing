@@ -1,0 +1,36 @@
+# ML Worker Dockerfile
+FROM pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+
+WORKDIR /app
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    gcc \
+    g++ \
+    libpq-dev \
+    libgdal-dev \
+    gdal-bin \
+    libspatialindex-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements and install Python dependencies
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy application code
+COPY . .
+
+# Create directories
+RUN mkdir -p /app/models/checkpoints /app/data/training /app/logs
+
+# Create non-root user
+RUN useradd --create-home --shell /bin/bash worker
+RUN chown -R worker:worker /app
+USER worker
+
+# Health check
+HEALTHCHECK --interval=60s --timeout=30s --start-period=10s --retries=3 \
+    CMD celery -A worker inspect ping
+
+# Start Celery worker
+CMD ["celery", "-A", "worker", "worker", "--loglevel=info", "--concurrency=1"]

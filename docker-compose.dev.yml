@@ -1,0 +1,79 @@
+services:
+  # Database
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: remote_sensing
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  # Redis for Celery
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  # Backend API (Development)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: ../docker/Dockerfile.backend
+    environment:
+      - DATABASE_URL=postgresql://postgres:password@postgres:5432/remote_sensing
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - JWT_SECRET_KEY=dev-jwt-secret-key
+      - DEBUG=true
+      - GOOGLE_CLOUD_PROJECT=your-dev-project
+      - GCS_BUCKET_NAME=your-dev-bucket
+    volumes:
+      - ./backend:/app
+      - uploads_data:/app/uploads
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+
+  # Development ML Worker
+  ml-worker:
+    build:
+      context: ./ml-worker
+      dockerfile: ../docker/Dockerfile.ml-worker
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - DATABASE_URL=postgresql://postgres:password@postgres:5432/remote_sensing
+      - GOOGLE_CLOUD_PROJECT=your-dev-project
+      - GCS_BUCKET_NAME=your-dev-bucket
+    volumes:
+      - ./ml-worker:/app
+      - model_data:/app/models
+      - training_data:/app/data
+    depends_on:
+      - redis
+      - postgres
+    command: ["celery", "-A", "worker", "worker", "--loglevel=info", "--reload"]
+
+  # Celery Monitor
+  flower:
+    image: mher/flower:0.9.7
+    command: flower --broker=redis://redis:6379/0 --port=5555
+    ports:
+      - "5555:5555"
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+    depends_on:
+      - redis
+
+volumes:
+  postgres_data:
+  uploads_data:
+  model_data:
+  training_data:
