@@ -4,7 +4,10 @@ FROM pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
 WORKDIR /app
 
 # Install system dependencies
-RUN apt-get update && apt-get install -y \
+RUN echo 'Acquire::Retries "5";\nAcquire::https::Timeout "30";' > /etc/apt/apt.conf.d/99custom && \
+    sed -i 's/http:\/\/archive.ubuntu.com/https:\/\/mirrors.edge.kernel.org/g' /etc/apt/sources.list && \
+    sed -i 's/http:\/\/security.ubuntu.com/https:\/\/mirrors.edge.kernel.org/g' /etc/apt/sources.list && \
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     gcc \
     g++ \
     libpq-dev \
